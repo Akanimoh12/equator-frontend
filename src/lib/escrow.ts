@@ -1,4 +1,5 @@
 import {
+  Account,
   Address,
   BASE_FEE,
   Contract,
@@ -154,4 +155,85 @@ export async function fundDeskMarginOnChain(
 
   const { txHash } = await submitContractCall(params.deskPublicKey, 'fund_desk_margin', args);
   return { txHash };
+}
+
+/** On-chain forward status, mirroring the contract's `ContractStatus` enum. */
+export type ForwardStatus = 'CREATED' | 'FUNDED' | 'ACTIVE' | 'SETTLED' | 'DEFAULTED' | 'CANCELLED';
+
+/** A forward as shown on the dashboards, from the backend or read from Soroban. */
+export interface ForwardSummary {
+  contractId: string;
+  importer: string;
+  /** null while the forward is still waiting for the desk's margin. */
+  marketMaker: string | null;
+  currencyPair: string;
+  notionalUsd: number;
+  strikeRate: number;
+  settlementRate: number | null;
+  /** Unix seconds. */
+  maturityTimestamp: number;
+  status: ForwardStatus;
+  rfqId?: string;
+  quoteId?: string;
+  txHash?: string;
+}
+
+const toNumber = (v: unknown) => Number(v ?? 0);
+
+/** Converts the contract's `ContractStatus` (`["Active"]` or `"Active"`) to a ForwardStatus. */
+function parseStatus(raw: unknown): ForwardStatus {
+  const name = Array.isArray(raw) ? raw[0] : raw;
+  return String(name).toUpperCase() as ForwardStatus;
+}
+
+/**
+ * Reads `get_forward(contract_id)` straight from Soroban by simulating the call
+ * (no signature or fee needed). Returns null if the forward does not exist.
+ */
+export async function getForwardOnChain(
+  contractId: string,
+  sourcePublicKey: string,
+): Promise<ForwardSummary | null> {
+  const rpcUrl = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
+  const networkPassphrase =
+    process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || 'Test SDF Network ; September 2015';
+  const escrowContractId = requiredEnv('NEXT_PUBLIC_ESCROW_CONTRACT_ID');
+  const server = getServer(rpcUrl);
+
+  // Simulation does not check the sequence number, so a placeholder account is enough.
+  const tx = new TransactionBuilder(new Account(sourcePublicKey, '0'), {
+    fee: BASE_FEE,
+    networkPassphrase,
+  })
+    .addOperation(
+      new Contract(escrowContractId).call(
+        'get_forward',
+        nativeToScVal(BigInt(contractId), { type: 'u64' }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (!SorobanRpc.Api.isSimulationSuccess(sim) || !sim.result) {
+    throw new Error(`Could not read forward #${contractId} from Soroban`);
+  }
+
+  const fwd = scValToNative(sim.result.retval) as Record<string, unknown> | null | undefined;
+  if (!fwd) return null;
+
+  const status = parseStatus(fwd.status);
+  const settlementRate = toNumber(fwd.settlement_rate);
+  return {
+    contractId: String(fwd.contract_id),
+    importer: String(fwd.importer),
+    // The contract stores the importer as a placeholder market maker until funded.
+    marketMaker: status === 'CREATED' ? null : String(fwd.market_maker),
+    currencyPair: String(fwd.currency_pair),
+    notionalUsd: toNumber(fwd.notional_usd) / 10 ** USDC_DECIMALS,
+    strikeRate: toNumber(fwd.strike_rate) / 10 ** RATE_DECIMALS,
+    settlementRate: settlementRate > 0 ? settlementRate / 10 ** RATE_DECIMALS : null,
+    maturityTimestamp: toNumber(fwd.maturity_timestamp),
+    status,
+  };
 }

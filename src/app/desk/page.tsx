@@ -11,7 +11,14 @@ import {
   validatePremiumPercent,
   validateStrikeRate,
 } from '@/lib/validation';
-import { fundDeskMarginOnChain, MARGIN_RATIO } from '@/lib/escrow';
+import { ForwardSummary, fundDeskMarginOnChain, MARGIN_RATIO } from '@/lib/escrow';
+import {
+  ForwardActivatedEvent,
+  ForwardSettledEvent,
+  loadForwardsForAddress,
+  mergeByKey,
+  rememberContract,
+} from '@/lib/dashboard';
 
 interface RFQItem {
   id: string;
@@ -20,6 +27,8 @@ interface RFQItem {
   notionalUsd: number;
   maturityDays: number;
   status: string;
+  /** Scoped by the backend to this desk's own quotes. */
+  quotes?: AcceptedQuote[];
 }
 
 interface AcceptedQuote {
@@ -29,6 +38,7 @@ interface AcceptedQuote {
   strikeRate: number;
   premiumPercent: number;
   deskMarginUsd: number;
+  status?: string;
 }
 
 interface MatchedEscrow {
@@ -40,9 +50,65 @@ interface MatchedEscrow {
   deskMarginUsd: number;
   contractId: string | null;
   creationTxHash: string | null;
-  status: 'AWAITING_ESCROW' | 'READY_TO_FUND' | 'FUNDING' | 'ACTIVE' | 'ERROR';
+  status:
+    | 'AWAITING_ESCROW'
+    | 'READY_TO_FUND'
+    | 'FUNDING'
+    | 'ACTIVE'
+    | 'SETTLED'
+    | 'CANCELLED'
+    | 'DEFAULTED'
+    | 'ERROR';
   errorMessage?: string;
   fundingTxHash?: string;
+}
+
+/** RFQ states a desk can still quote on. */
+const QUOTABLE_RFQ_STATUSES = new Set(['OPEN', 'QUOTED']);
+
+const escrowKey = (e: MatchedEscrow) => e.quoteId;
+
+function forwardToEscrow(f: ForwardSummary): MatchedEscrow {
+  const status: MatchedEscrow['status'] =
+    f.status === 'CREATED'
+      ? 'READY_TO_FUND'
+      : f.status === 'FUNDED'
+        ? 'ACTIVE'
+        : f.status;
+  return {
+    rfqId: f.rfqId ?? '',
+    quoteId: f.quoteId ?? `contract-${f.contractId}`,
+    currencyPair: f.currencyPair,
+    notionalUsd: f.notionalUsd,
+    strikeRate: f.strikeRate,
+    // Matching margin; MARGIN_RATIO is used for both counterparties.
+    deskMarginUsd: Math.round(f.notionalUsd * MARGIN_RATIO),
+    contractId: f.contractId,
+    creationTxHash: f.txHash ?? null,
+    status,
+  };
+}
+
+/** Accepted RFQs where this desk won but the importer hasn't created the escrow yet. */
+function awaitingEscrowsFrom(rfqs: RFQItem[], deskAddress: string): MatchedEscrow[] {
+  return rfqs.flatMap((rfq) => {
+    if (rfq.status !== 'ACCEPTED') return [];
+    const quote = rfq.quotes?.find((q) => q.deskAddress === deskAddress && q.status === 'ACCEPTED');
+    if (!quote) return [];
+    return [
+      {
+        rfqId: rfq.id,
+        quoteId: quote.id,
+        currencyPair: rfq.currencyPair,
+        notionalUsd: Number(rfq.notionalUsd),
+        strikeRate: Number(quote.strikeRate),
+        deskMarginUsd: Number(quote.deskMarginUsd),
+        contractId: null,
+        creationTxHash: null,
+        status: 'AWAITING_ESCROW' as const,
+      },
+    ];
+  });
 }
 
 export default function DeskTerminal() {
@@ -68,11 +134,30 @@ export default function DeskTerminal() {
     // adds it to the desk room for live RFQ broadcasts. Emits are ordered.
     if (walletAddress) identifyRfqSocket(walletAddress, 'MARKET_MAKER');
 
-    socket.emit('get_open_rfqs', (openRfqs: RFQItem[]) => {
-      if (Array.isArray(openRfqs)) {
-        setRfqs(openRfqs);
+    let cancelled = false;
+
+    socket.emit('get_open_rfqs', (allRfqs: RFQItem[]) => {
+      if (cancelled || !Array.isArray(allRfqs)) return;
+      setRfqs(allRfqs.filter((r) => QUOTABLE_RFQ_STATUSES.has(r.status)));
+      if (walletAddress) {
+        // Rows already known (e.g. from on-chain forwards) take precedence.
+        const awaiting = awaitingEscrowsFrom(allRfqs, walletAddress);
+        setMatchedEscrows((prev) => mergeByKey(prev, awaiting, escrowKey));
       }
     });
+
+    // Restore matched forwards after a refresh, including the contractId to fund.
+    if (walletAddress) {
+      loadForwardsForAddress(walletAddress)
+        .then((forwards) => {
+          if (cancelled) return;
+          const escrows = forwards
+            .filter((f) => f.status === 'CREATED' || f.marketMaker === walletAddress)
+            .map(forwardToEscrow);
+          setMatchedEscrows((prev) => mergeByKey(escrows, prev, escrowKey));
+        })
+        .catch((error) => console.error('Failed to load matched forwards:', error));
+    }
 
     const onRfqBroadcast = (newRfq: RFQItem) => {
       setRfqs((prev) => [newRfq, ...prev]);
@@ -83,7 +168,7 @@ export default function DeskTerminal() {
       if (data.acceptedQuote.deskAddress !== walletAddress) return;
 
       setMatchedEscrows((prev) => [
-        ...prev,
+        ...prev.filter((e) => e.quoteId !== data.acceptedQuote.id),
         {
           rfqId: data.rfq.id,
           quoteId: data.acceptedQuote.id,
@@ -99,6 +184,14 @@ export default function DeskTerminal() {
     };
 
     const onEscrowCreated = (data: { rfqId: string; quoteId: string; contractId: string; txHash: string }) => {
+      if (walletAddress) {
+        rememberContract(walletAddress, {
+          contractId: data.contractId,
+          rfqId: data.rfqId,
+          quoteId: data.quoteId,
+          txHash: data.txHash,
+        });
+      }
       setMatchedEscrows((prev) =>
         prev.map((escrow) =>
           escrow.rfqId === data.rfqId && escrow.quoteId === data.quoteId
@@ -113,14 +206,30 @@ export default function DeskTerminal() {
       );
     };
 
+    const updateByContract = (contractId: string, patch: Partial<MatchedEscrow>) =>
+      setMatchedEscrows((prev) =>
+        prev.map((e) => (e.contractId === String(contractId) ? { ...e, ...patch } : e)),
+      );
+
+    const onForwardActivated = (data: ForwardActivatedEvent) =>
+      updateByContract(data.contractId, { status: 'ACTIVE', errorMessage: undefined });
+
+    const onForwardSettled = (data: ForwardSettledEvent) =>
+      updateByContract(data.contractId, { status: 'SETTLED' });
+
     socket.on('rfq_broadcast', onRfqBroadcast);
     socket.on('contract_matched', onContractMatched);
     socket.on('escrow_created', onEscrowCreated);
+    socket.on('forward_activated', onForwardActivated);
+    socket.on('forward_settled', onForwardSettled);
 
     return () => {
+      cancelled = true;
       socket.off('rfq_broadcast', onRfqBroadcast);
       socket.off('contract_matched', onContractMatched);
       socket.off('escrow_created', onEscrowCreated);
+      socket.off('forward_activated', onForwardActivated);
+      socket.off('forward_settled', onForwardSettled);
     };
   }, [walletAddress]);
 
@@ -325,6 +434,9 @@ export default function DeskTerminal() {
                               READY_TO_FUND: 'Ready to Fund',
                               FUNDING: 'Depositing…',
                               ACTIVE: 'Active (Funded)',
+                              SETTLED: 'Settled',
+                              CANCELLED: 'Cancelled',
+                              DEFAULTED: 'Defaulted',
                             }[escrow.status]
                           }
                         </span>
@@ -336,7 +448,7 @@ export default function DeskTerminal() {
                         disabled={escrow.status !== 'READY_TO_FUND' && escrow.status !== 'ERROR'}
                         className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:cursor-not-allowed text-white rounded-lg text-xs font-semibold shadow transition-all"
                       >
-                        {escrow.status === 'ACTIVE' ? 'Funded' : 'Fund Escrow'}
+                        {escrow.status === 'ACTIVE' || escrow.status === 'SETTLED' ? 'Funded' : 'Fund Escrow'}
                       </button>
                     </td>
                   </tr>

@@ -11,7 +11,14 @@ import {
   validateMaturityDays,
   validateNotional,
 } from '@/lib/validation';
-import { createForwardOnChain, MARGIN_RATIO } from '@/lib/escrow';
+import { createForwardOnChain, ForwardStatus, ForwardSummary, MARGIN_RATIO } from '@/lib/escrow';
+import {
+  ForwardActivatedEvent,
+  ForwardSettledEvent,
+  loadForwardsForAddress,
+  mergeByKey,
+  rememberContract,
+} from '@/lib/dashboard';
 
 interface Quote {
   id: string;
@@ -25,6 +32,7 @@ interface Quote {
 
 interface RFQItem {
   id: string;
+  importerAddress: string;
   currencyPair: string;
   notionalUsd: number;
   maturityDays: number;
@@ -37,10 +45,33 @@ interface ActiveHedge {
   pair: string;
   notional: number;
   strikeRate: number;
-  desk: string;
-  maturityDays: number;
-  status: string;
-  txHash: string;
+  desk: string | null;
+  status: ForwardStatus;
+  txHash?: string;
+}
+
+const HEDGE_STATUS_LABELS: Record<ForwardStatus, string> = {
+  CREATED: 'Escrow Created — Awaiting Desk Funding',
+  FUNDED: 'Funded',
+  ACTIVE: 'Active',
+  SETTLED: 'Settled',
+  DEFAULTED: 'Defaulted',
+  CANCELLED: 'Cancelled',
+};
+
+/** RFQ states that still belong in the "pending" list. */
+const PENDING_RFQ_STATUSES = new Set(['OPEN', 'QUOTED']);
+
+function toHedge(f: ForwardSummary): ActiveHedge {
+  return {
+    id: f.contractId,
+    pair: f.currencyPair,
+    notional: f.notionalUsd,
+    strikeRate: f.strikeRate,
+    desk: f.marketMaker,
+    status: f.status,
+    txHash: f.txHash,
+  };
 }
 
 export default function ImporterPortal() {
@@ -64,6 +95,36 @@ export default function ImporterPortal() {
     if (walletAddress) identifyRfqSocket(walletAddress, 'IMPORTER');
   }, [walletAddress]);
 
+  // Restore the dashboard after a refresh: pending RFQs from the RFQ server,
+  // forwards from the backend (or Soroban as a fallback).
+  useEffect(() => {
+    if (!walletAddress) return;
+    let cancelled = false;
+
+    getRfqSocket().emit('get_open_rfqs', (all: RFQItem[]) => {
+      if (cancelled || !Array.isArray(all)) return;
+      const mine = all.filter(
+        (r) => r.importerAddress === walletAddress && PENDING_RFQ_STATUSES.has(r.status),
+      );
+      setRfqs((prev) => mergeByKey(mine, prev, (r) => r.id));
+    });
+
+    loadForwardsForAddress(walletAddress)
+      .then((forwards) => {
+        if (cancelled) return;
+        const hedges = forwards.filter((f) => f.importer === walletAddress).map(toHedge);
+        setActiveHedges((prev) => mergeByKey(hedges, prev, (h) => h.id));
+      })
+      .catch((error) => {
+        console.error('Failed to load forward contracts:', error);
+        if (!cancelled) setErrorMessage('Could not load your existing forward contracts.');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [walletAddress]);
+
   useEffect(() => {
     const socket = getRfqSocket();
 
@@ -77,12 +138,34 @@ export default function ImporterPortal() {
       setRfqs((prev) => prev.filter((item) => item.id !== data.rfq.id));
     };
 
+    const onForwardActivated = (data: ForwardActivatedEvent) => {
+      setActiveHedges((prev) =>
+        prev.map<ActiveHedge>((h) =>
+          h.id === String(data.contractId)
+            ? { ...h, status: 'ACTIVE', desk: data.marketMaker }
+            : h,
+        ),
+      );
+    };
+
+    const onForwardSettled = (data: ForwardSettledEvent) => {
+      setActiveHedges((prev) =>
+        prev.map<ActiveHedge>((h) =>
+          h.id === String(data.contractId) ? { ...h, status: 'SETTLED' } : h,
+        ),
+      );
+    };
+
     socket.on('quote_broadcast', onQuoteBroadcast);
     socket.on('contract_matched', onContractMatched);
+    socket.on('forward_activated', onForwardActivated);
+    socket.on('forward_settled', onForwardSettled);
 
     return () => {
       socket.off('quote_broadcast', onQuoteBroadcast);
       socket.off('contract_matched', onContractMatched);
+      socket.off('forward_activated', onForwardActivated);
+      socket.off('forward_settled', onForwardSettled);
     };
   }, []);
 
@@ -141,16 +224,17 @@ export default function ImporterPortal() {
         maturityDays: rfq.maturityDays,
       });
 
+      rememberContract(walletAddress, { contractId, rfqId: rfq.id, quoteId: quote.id, txHash });
+
       setActiveHedges((prev) => [
-        ...prev,
+        ...prev.filter((h) => h.id !== contractId),
         {
           id: contractId,
           pair: rfq.currencyPair,
           notional: rfq.notionalUsd,
           strikeRate: quote.strikeRate,
           desk: quote.deskAddress,
-          maturityDays: rfq.maturityDays,
-          status: 'Escrow Created — Awaiting Desk Funding',
+          status: 'CREATED',
           txHash,
         },
       ]);
@@ -371,9 +455,11 @@ export default function ImporterPortal() {
                     <td className="p-3 font-semibold text-white">{hedge.pair}</td>
                     <td className="p-3">{formatCurrency(hedge.notional)}</td>
                     <td className="p-3 text-white font-mono">{hedge.strikeRate}</td>
-                    <td className="p-3 font-mono">{formatAddress(hedge.desk)}</td>
-                    <td className="p-3 text-emerald-400 font-semibold">{hedge.status}</td>
-                    <td className="p-3 font-mono text-xs text-slate-500">{formatAddress(hedge.txHash)}</td>
+                    <td className="p-3 font-mono">{hedge.desk ? formatAddress(hedge.desk) : '—'}</td>
+                    <td className="p-3 text-emerald-400 font-semibold">{HEDGE_STATUS_LABELS[hedge.status] ?? hedge.status}</td>
+                    <td className="p-3 font-mono text-xs text-slate-500">
+                      {hedge.txHash ? formatAddress(hedge.txHash) : '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
