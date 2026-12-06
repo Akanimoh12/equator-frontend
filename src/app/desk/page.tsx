@@ -16,6 +16,7 @@ import {
   ForwardActivatedEvent,
   ForwardSettledEvent,
   loadForwardsForAddress,
+  loadKnownContracts,
   mergeByKey,
   rememberContract,
 } from '@/lib/dashboard';
@@ -120,6 +121,9 @@ export default function DeskTerminal() {
   const [matchedEscrows, setMatchedEscrows] = useState<MatchedEscrow[]>([]);
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [isSubmittingQuote, setIsSubmittingQuote] = useState(false);
+  const [isLoadingRfqs, setIsLoadingRfqs] = useState(true);
+  const [isLoadingEscrows, setIsLoadingEscrows] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const socketConnected = useRfqSocketConnected();
 
   const strikeRateError = validateStrikeRate(strikeRate);
@@ -135,28 +139,55 @@ export default function DeskTerminal() {
     if (walletAddress) identifyRfqSocket(walletAddress, 'MARKET_MAKER');
 
     let cancelled = false;
+    setLoadError(null);
+    setIsLoadingRfqs(true);
 
-    socket.emit('get_open_rfqs', (allRfqs: RFQItem[]) => {
-      if (cancelled || !Array.isArray(allRfqs)) return;
-      setRfqs(allRfqs.filter((r) => QUOTABLE_RFQ_STATUSES.has(r.status)));
-      if (walletAddress) {
-        // Rows already known (e.g. from on-chain forwards) take precedence.
-        const awaiting = awaitingEscrowsFrom(allRfqs, walletAddress);
-        setMatchedEscrows((prev) => mergeByKey(prev, awaiting, escrowKey));
-      }
-    });
+    emitRfqEvent<RFQItem[]>('get_open_rfqs', {})
+      .then((allRfqs) => {
+        if (cancelled || !Array.isArray(allRfqs)) return;
+        setRfqs(allRfqs.filter((r) => QUOTABLE_RFQ_STATUSES.has(r.status)));
+        if (walletAddress) {
+          // Skip quotes whose escrow we already know about, and let rows that
+          // are already shown (e.g. on-chain forwards) take precedence.
+          const escrowedQuoteIds = new Set(loadKnownContracts(walletAddress).map((c) => c.quoteId));
+          const awaiting = awaitingEscrowsFrom(allRfqs, walletAddress).filter(
+            (e) => !escrowedQuoteIds.has(e.quoteId),
+          );
+          setMatchedEscrows((prev) => mergeByKey(prev, awaiting, escrowKey));
+        }
+      })
+      .catch((error) => {
+        console.error('Failed to load RFQs:', error);
+        if (!cancelled) setLoadError('Could not load RFQs from the RFQ server.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingRfqs(false);
+      });
 
     // Restore matched forwards after a refresh, including the contractId to fund.
     if (walletAddress) {
+      setIsLoadingEscrows(true);
       loadForwardsForAddress(walletAddress)
         .then((forwards) => {
           if (cancelled) return;
+          // The same wallet may also have created forwards as an importer
+          // (shared localStorage); those aren't this desk's to fund.
           const escrows = forwards
-            .filter((f) => f.status === 'CREATED' || f.marketMaker === walletAddress)
+            .filter(
+              (f) =>
+                f.importer !== walletAddress &&
+                (f.status === 'CREATED' || f.marketMaker === walletAddress),
+            )
             .map(forwardToEscrow);
           setMatchedEscrows((prev) => mergeByKey(escrows, prev, escrowKey));
         })
-        .catch((error) => console.error('Failed to load matched forwards:', error));
+        .catch((error) => {
+          console.error('Failed to load matched forwards:', error);
+          if (!cancelled) setLoadError('Could not load your matched forwards from Soroban.');
+        })
+        .finally(() => {
+          if (!cancelled) setIsLoadingEscrows(false);
+        });
     }
 
     const onRfqBroadcast = (newRfq: RFQItem) => {
@@ -350,11 +381,17 @@ export default function DeskTerminal() {
         </div>
       </div>
 
+      {loadError && (
+        <div className="bg-red-950/50 border border-red-900 text-red-400 text-sm px-4 py-3 rounded-xl">
+          {loadError}
+        </div>
+      )}
+
       <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-4">
         <h2 className="text-xl font-semibold text-white">Live RFQ Order Flow</h2>
         {rfqs.length === 0 ? (
           <div className="text-slate-500 text-sm text-center py-12 border border-dashed border-slate-800 rounded-xl">
-            Waiting for live RFQs broadcasted by importers...
+            {isLoadingRfqs ? 'Loading RFQs…' : 'Waiting for live RFQs broadcasted by importers...'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -401,7 +438,9 @@ export default function DeskTerminal() {
         <h2 className="text-xl font-semibold text-white">Matched Forwards — Escrow Funding</h2>
         {matchedEscrows.length === 0 ? (
           <div className="text-slate-500 text-sm text-center py-8">
-            No matched quotes yet. Once an importer accepts your quote, fund your margin here.
+            {isLoadingEscrows
+              ? 'Loading your matched forwards…'
+              : 'No matched quotes yet. Once an importer accepts your quote, fund your margin here.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
